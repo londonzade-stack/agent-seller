@@ -45,15 +45,17 @@ import {
   bulkUnsubscribe,
   bulkTrashByQuery,
   getConnectedProvider,
+  // Exact mailbox counts. The unified helper dispatches to Gmail label counts or
+  // Outlook mailFolder counts, so the getInboxStats tool can report a true inbox
+  // total for BOTH providers instead of a scan capped at 100. Aliased so it does
+  // not read as the tool of the same name.
+  getInboxStats as getMailboxStats,
 } from '@/lib/email/unified'
 import {
   searchWeb,
   findCompanies,
   researchCompany,
 } from '@/lib/exa/service'
-// Exact Gmail mailbox counts (label-based). Imported for the getInboxStats tool
-// so we can report a true inbox total instead of a scan capped at 100.
-import { getInboxStats as getGmailInboxStats } from '@/lib/gmail/service'
 
 export const maxDuration = 120
 
@@ -90,7 +92,7 @@ If the user mentions an email, a sender, or a subject — go search for it, read
 "What did John send me?" → searchEmails(from:john) → readEmail → answer with the actual content
 "Reply to that invoice email" → searchEmails(subject:invoice newer_than:7d) → readEmail → draft a smart reply based on the content
 "What's in my inbox?" → getRecentEmails(today) → summarize the actual emails
-"How many emails are in my inbox?" / "What's my inbox total?" → getInboxStats(timeframe: "week") → report the EXACT number from inboxTotal (and inboxUnread). NEVER say you can only count ~100 — getInboxStats returns the true mailbox total for Gmail.
+"How many emails are in my inbox?" / "What's my inbox total?" → getInboxStats(timeframe: "week") → report the EXACT number from inboxTotal (and inboxUnread). NEVER say you can only count ~100 — getInboxStats returns the true mailbox total for both Gmail and Outlook.
 "Show me my last 10 emails" → getRecentEmails(timeframe: "all", maxResults: 10) → present in a table
 "Show me a table of my last 10 emails" → getRecentEmails(timeframe: "all", maxResults: 10) → format as a markdown table
 
@@ -229,26 +231,7 @@ NEVER send or draft an email to an address the user has not explicitly specified
 - Be concise. No filler. No "Great question!" or "I'd be happy to help!"
 - When you draft an email, show the full draft (to, subject, body) so the user can review it.
 
-## GMAIL SEARCH SYNTAX — IMPORTANT
-
-NEVER use "after:today" or "before:today" — those are NOT valid Gmail queries and will return 0 results.
-Use these instead:
-- "Today's emails" → newer_than:1d
-- "This week" → newer_than:7d
-- "Last 30 days" → newer_than:30d
-- "Specific date" → after:2026/02/12 (YYYY/MM/DD format only)
-- "Date range" → after:2026/01/01 before:2026/02/01
-
-Common useful operators:
-- from:sender@example.com
-- to:recipient@example.com
-- subject:keyword
-- has:attachment
-- filename:pdf (or filename:xlsx, filename:docx)
-- is:unread / is:read / is:starred
-- label:name
-- newer_than:Nd / newer_than:Nm / newer_than:Ny (days/months/years)
-- larger:5M / smaller:1M
+{{SEARCH_SYNTAX}}
 
 ## SMART DEFAULTS
 
@@ -276,6 +259,63 @@ When the user wants something automated, scheduled, or recurring (not a one-time
 - "Unsubscribe from new newsletters daily" → taskType: 'unsubscribe_sweep', frequency: 'daily'
 - Always confirm what was created and when it will next run.
 - If the user asks to "do this every day/week/month" after a regular action, offer to set it up as a recurring task.`
+
+// ─── Provider-specific search syntax ────────────────────────────────
+// SYSTEM_PROMPT carries a {{SEARCH_SYNTAX}} placeholder that the POST handler
+// swaps for one of these per request. Search queries are handed to the connected
+// provider verbatim, and the two providers understand very different operator
+// sets — teaching Gmail syntax to an Outlook user silently returns wrong
+// results, because Outlook treats unknown operators as literal text.
+
+// Gmail: unchanged from the original prompt — full Gmail search syntax.
+const GMAIL_SEARCH_SYNTAX = `## GMAIL SEARCH SYNTAX — IMPORTANT
+
+NEVER use "after:today" or "before:today" — those are NOT valid Gmail queries and will return 0 results.
+Use these instead:
+- "Today's emails" → newer_than:1d
+- "This week" → newer_than:7d
+- "Last 30 days" → newer_than:30d
+- "Specific date" → after:2026/02/12 (YYYY/MM/DD format only)
+- "Date range" → after:2026/01/01 before:2026/02/01
+
+Common useful operators:
+- from:sender@example.com
+- to:recipient@example.com
+- subject:keyword
+- has:attachment
+- filename:pdf (or filename:xlsx, filename:docx)
+- is:unread / is:read / is:starred
+- label:name
+- newer_than:Nd / newer_than:Nm / newer_than:Ny (days/months/years)
+- larger:5M / smaller:1M`
+
+// Outlook: keep this list in sync with translateSearchQuery() in
+// src/lib/outlook/service.ts — it is the only thing that turns query text into
+// Microsoft Graph $filter/$search. Anything it does not explicitly handle is
+// forwarded as a literal search phrase, so only advertise operators the
+// translator clearly supports today, and widen this list as it grows.
+const OUTLOOK_SEARCH_SYNTAX = `## OUTLOOK SEARCH SYNTAX — IMPORTANT
+
+The user is on Outlook, NOT Gmail. Outlook understands only a SMALL subset of the Gmail operators. Anything else is treated as literal text to match, which silently returns wrong or empty results.
+
+Operators that WORK on Outlook:
+- newer_than:1d / newer_than:7d / newer_than:30d — also Nm (months) and Ny (years). "Today's emails" → newer_than:1d, "this week" → newer_than:7d.
+- is:unread / is:read
+- has:attachment
+- from:sender@example.com, to:recipient@example.com, subject:keyword — matched by Outlook's own search
+- Plain keywords ("invoice", "Johnson proposal") — full-text match across subject and body
+
+Operators that DO NOT work on Outlook — NEVER put these in a query:
+in:inbox, in:sent, in:anywhere, label:name, category:promotions (or any category:), is:starred, is:important, older_than:, after:YYYY/MM/DD, before:, larger:, smaller:, filename:, list:, deliveredto:
+
+What to do instead:
+- "Older than 30 days" / a date range → there is no age operator; search without a date operator and filter the results yourself using each email's date field.
+- "Starred" → Outlook calls these flagged; there is no search operator, so pull recent emails and read the flag on each result.
+- "Promotions" / "newsletters" → use findUnsubscribableEmails, or search plain keywords like "unsubscribe" or "newsletter".
+- "Everything in the inbox" → search with no query at all (searches the mailbox), never "in:inbox".
+- Keep queries SIMPLE: one operator plus at most one keyword phrase. Long Gmail-style operator chains do not translate.
+
+Examples elsewhere in these instructions use Gmail operators (e.g. category:promotions, older_than:30d, in:inbox). Do NOT copy them literally — translate them to the supported operators above first.`
 
 // Pro plan system prompt addition
 const PRO_SYSTEM_PROMPT = `
@@ -395,14 +435,25 @@ function createTools(
   provider: string = '',
 ) {
   const isPro = plan === 'pro'
-  const isGmail = provider === 'gmail'
+  // Gmail is the default wording (it is also what an unconnected user sees).
+  const isOutlook = provider === 'outlook'
+
+  // Tool descriptions must not hardcode "Gmail" — the same tools drive Outlook.
+  // providerName names the connected mailbox; searchHint mirrors the operator
+  // subset documented in OUTLOOK_SEARCH_SYNTAX / GMAIL_SEARCH_SYNTAX above.
+  const providerName = isOutlook ? 'Outlook' : 'Gmail'
+  const searchHint = isOutlook
+    ? 'Outlook supports ONLY: newer_than:Nd/Nm/Ny, is:unread, is:read, has:attachment, from:, to:, subject:, and plain keywords. NEVER use in:inbox, label:, category:, older_than:, after:/before:, is:starred, filename:, larger:/smaller: — Outlook matches them as literal text and returns wrong results.'
+    : 'Supports full Gmail search syntax. For "today" use newer_than:1d (NOT after:today which is invalid). For date ranges use after:YYYY/MM/DD format.'
+  const labelNoun = isOutlook ? 'folder' : 'label'
+  const labelNounPlural = isOutlook ? 'folders' : 'labels'
 
   return {
     // ============ SEARCH & READ ============
     searchEmails: tool({
-      description: 'Power search Gmail with any query. Supports full Gmail search syntax. IMPORTANT: For "today" use newer_than:1d (NOT after:today which is invalid). For date ranges use after:YYYY/MM/DD format.',
+      description: `Power search the user's ${providerName} mailbox with any query. ${searchHint}`,
       inputSchema: z.object({
-        query: z.string().describe('Gmail search query. Use newer_than:1d for today, newer_than:7d for this week. NEVER use after:today. Date format: after:YYYY/MM/DD'),
+        query: z.string().describe(`${providerName} search query. Use newer_than:1d for today, newer_than:7d for this week. ${isOutlook ? 'Stick to the Outlook-supported operators; plain keywords are always safe.' : 'NEVER use after:today. Date format: after:YYYY/MM/DD'}`),
         maxResults: z.number().optional().default(20).describe('Max emails to return (default 20, max 500). Use 500 for bulk operations like "delete all from X" or "archive everything".'),
       }),
       execute: async ({ query, maxResults }) => {
@@ -745,7 +796,7 @@ function createTools(
 
     // ============ LABELS ============
     getLabels: tool({
-      description: 'Get all Gmail labels.',
+      description: `Get all ${providerName} ${labelNounPlural}.`,
       inputSchema: z.object({}),
       execute: async () => {
         if (!isEmailConnected || !userId) {
@@ -762,9 +813,9 @@ function createTools(
     }),
 
     createLabel: tool({
-      description: 'Create a new Gmail label.',
+      description: `Create a new ${providerName} ${labelNoun}.`,
       inputSchema: z.object({
-        name: z.string().describe('Label name'),
+        name: z.string().describe(`${isOutlook ? 'Folder' : 'Label'} name`),
         backgroundColor: z.string().optional().describe('Background color hex'),
         textColor: z.string().optional().describe('Text color hex'),
       }),
@@ -774,29 +825,33 @@ function createTools(
         }
         try {
           const label = await createLabel(userId, name, { backgroundColor, textColor })
+          // Deep link only makes sense for Gmail — an Outlook folder has no
+          // equivalent stable URL, so omit it rather than hand out a dead link.
           const encodedName = encodeURIComponent(name).replace(/%20/g, '+')
-          const gmailUrl = `https://mail.google.com/mail/u/0/#label/${encodedName}`
-          return { success: true, message: `Label "${name}" created!`, label, gmailUrl }
+          const gmailUrl = isOutlook ? undefined : `https://mail.google.com/mail/u/0/#label/${encodedName}`
+          return { success: true, message: `${isOutlook ? 'Folder' : 'Label'} "${name}" created!`, label, gmailUrl }
         } catch (error: unknown) {
           sanitizeError('Create label error', error)
           // Provide actionable error details to the agent
           const errMsg = error instanceof Error ? error.message : String(error)
           if (errMsg.includes('409') || errMsg.toLowerCase().includes('already exists')) {
-            return { success: false, error: `A label named "${name}" already exists. Use getLabels to find its ID.` }
+            return { success: false, error: `A ${labelNoun} named "${name}" already exists. Use getLabels to find its ID.` }
           }
           if (errMsg.includes('403') || errMsg.includes('insufficient')) {
-            return { success: false, error: 'Insufficient permissions to create labels. The user may need to reconnect Gmail.' }
+            return { success: false, error: `Insufficient permissions to create ${labelNounPlural}. The user may need to reconnect ${providerName}.` }
           }
-          return { success: false, error: `Failed to create label: ${errMsg.slice(0, 150)}` }
+          return { success: false, error: `Failed to create ${labelNoun}: ${errMsg.slice(0, 150)}` }
         }
       },
     }),
 
     applyLabels: tool({
-      description: 'Apply labels to emails. Supports bulk operations.',
+      description: isOutlook
+        ? 'Move emails into an Outlook folder (Outlook has folders, not labels — an email lives in exactly one folder). Supports bulk operations. Only the FIRST folder ID is used.'
+        : 'Apply labels to emails. Supports bulk operations.',
       inputSchema: z.object({
         emailIds: z.array(z.string()).describe('Array of email IDs'),
-        labelIds: z.array(z.string()).describe('Array of label IDs to apply'),
+        labelIds: z.array(z.string()).describe(isOutlook ? 'Folder IDs — only the first is used, since an email moves into one folder' : 'Array of label IDs to apply'),
       }),
       execute: async ({ emailIds, labelIds }) => {
         if (!isEmailConnected || !userId) {
@@ -804,17 +859,25 @@ function createTools(
         }
         try {
           const result = await applyLabels(userId, emailIds, labelIds)
-          return { success: true, message: `Labels applied to ${result.modifiedCount} emails!`, modifiedCount: result.modifiedCount }
+          return {
+            success: true,
+            message: isOutlook
+              ? `Moved ${result.modifiedCount} emails into the folder!`
+              : `Labels applied to ${result.modifiedCount} emails!`,
+            modifiedCount: result.modifiedCount,
+          }
         } catch (error: unknown) {
           sanitizeError('Apply labels error', error)
           const errMsg = error instanceof Error ? error.message : String(error)
-          return { success: false, error: `Failed to apply labels: ${errMsg.slice(0, 150)}` }
+          return { success: false, error: `Failed to apply ${labelNounPlural}: ${errMsg.slice(0, 150)}` }
         }
       },
     }),
 
     removeLabels: tool({
-      description: 'Remove labels from emails. Supports bulk operations.',
+      description: isOutlook
+        ? 'NOT SUPPORTED on Outlook — Outlook has folders, not labels, so there is nothing to remove. Calling this does nothing; use applyLabels to move emails to a different folder instead.'
+        : 'Remove labels from emails. Supports bulk operations.',
       inputSchema: z.object({
         emailIds: z.array(z.string()).describe('Array of email IDs'),
         labelIds: z.array(z.string()).describe('Array of label IDs to remove'),
@@ -822,6 +885,16 @@ function createTools(
       execute: async ({ emailIds, labelIds }) => {
         if (!isEmailConnected || !userId) {
           return { success: false, message: 'Please connect your email first (Gmail or Outlook).', requiresConnection: true }
+        }
+        // The unified helper is a silent no-op on Outlook (it returns
+        // modifiedCount: 0), which used to be reported as a success. Be honest
+        // so the model never tells an Outlook user their labels were removed.
+        if (isOutlook) {
+          return {
+            success: false,
+            unsupported: true,
+            error: 'Removing labels is not supported on Outlook — emails live in folders, not labels. Tell the user this, do NOT claim anything was removed. To reorganize, move the emails to another folder with applyLabels.',
+          }
         }
         try {
           const result = await removeLabels(userId, emailIds, labelIds)
@@ -887,9 +960,11 @@ function createTools(
     }),
 
     bulkTrashByQuery: tool({
-      description: 'Trash ALL emails matching a Gmail search query in one shot. Automatically paginates through all results — no 500 limit. Use this when user wants to delete ALL emails, or a huge number (1000+). MUST get user approval FIRST using the [APPROVAL_REQUIRED] block.',
+      description: `Trash ALL emails matching an email search query in one shot. Automatically paginates through all results — no 500 limit. Use this when user wants to delete ALL emails, or a huge number (1000+). ${searchHint} MUST get user approval FIRST using the [APPROVAL_REQUIRED] block.`,
       inputSchema: z.object({
-        query: z.string().describe('Gmail search query, e.g. "in:inbox", "from:example.com", "category:promotions", "older_than:1y", "is:unread". Use "in:inbox" to trash everything in inbox.'),
+        query: z.string().describe(isOutlook
+          ? 'Outlook search query, e.g. "from:example.com", "is:unread", "has:attachment", "newer_than:30d", or plain keywords. Leave empty to target the whole mailbox — do NOT use "in:inbox", "category:" or "older_than:".'
+          : 'Gmail search query, e.g. "in:inbox", "from:example.com", "category:promotions", "older_than:1y", "is:unread". Use "in:inbox" to trash everything in inbox.'),
         confirmed: z.boolean().describe('MUST be true — set only AFTER user approves via the approval card'),
       }),
       execute: async ({ query, confirmed }) => {
@@ -1141,7 +1216,7 @@ function createTools(
     }),
 
     getInboxStats: tool({
-      description: 'Get inbox statistics and analytics, INCLUDING the EXACT total number of emails in the inbox. Use this to answer "how many emails are in my inbox" or "what is my inbox total" — report the exact inboxTotal (and inboxUnread) number. For Gmail these are real mailbox counts from Gmail labels (NOT capped at 100 and NOT limited by the timeframe). For Outlook, inboxTotal/inboxUnread are null (not available yet) — say so. Also returns timeframe analytics: top senders, unread count, and emails with attachments for the selected period.',
+      description: `Get inbox statistics and analytics, INCLUDING the EXACT total number of emails in the inbox. Use this to answer "how many emails are in my inbox" or "what is my inbox total" — report the exact inboxTotal (and inboxUnread) number. These are real mailbox counts from ${isOutlook ? 'the Outlook Inbox folder' : 'Gmail labels'} (NOT capped at 100 and NOT limited by the timeframe). Also returns timeframe analytics: top senders, unread count, and emails with attachments for the selected period.`,
       inputSchema: z.object({
         timeframe: z.enum(['today', 'week', 'month']).describe('Time period for the analytics (top senders, unread, attachments). The exact inbox total is independent of this.'),
       }),
@@ -1177,28 +1252,31 @@ function createTools(
             if (e.hasAttachments) withAttachments++
           })
 
+          // Aggregation stays keyed on the RAW `from` header so the grouping and
+          // counts are exact. Only the RETURNED value is demarcated: the display
+          // name in a From header is attacker-controlled free text, so it goes
+          // through safeSender — same treatment every other tool gives a sender
+          // (bare address verbatim, human-written name wrapped as untrusted).
           const topSenders = Object.entries(senderCounts)
             .sort((a, b) => b[1] - a[1])
             .slice(0, 10)
-            .map(([sender, count]) => ({ sender, count }))
+            .map(([sender, count]) => ({ ...safeSender(sender), count }))
 
-          // EXACT mailbox totals. For Gmail we pull real label counts (single
-          // fast API call, not capped at 100 and not timeframe-limited). Outlook
-          // has no equivalent here yet, so we degrade gracefully to null.
+          // EXACT mailbox totals for BOTH providers (single fast API call, not
+          // capped at 100 and not timeframe-limited): Gmail label counts or
+          // Outlook mailFolder totalItemCount/unreadItemCount. Both return the
+          // same { inbox: { total, unread, threads }, ... } shape. Degrade
+          // gracefully to null if the provider call fails.
           let inboxTotal: number | null = null
           let inboxUnread: number | null = null
           let exactTotalsNote: string | undefined
-          if (isGmail) {
-            try {
-              const mailbox = await getGmailInboxStats(userId)
-              inboxTotal = mailbox.inbox.total
-              inboxUnread = mailbox.inbox.unread
-            } catch (statsErr) {
-              sanitizeError('Exact inbox stats error', statsErr)
-              exactTotalsNote = 'Exact inbox totals were temporarily unavailable; the totalEmails below is a recent sample only.'
-            }
-          } else {
-            exactTotalsNote = 'Exact inbox totals are not available for Outlook yet; totalEmails below reflects up to 100 recent emails in the selected timeframe.'
+          try {
+            const mailbox = await getMailboxStats(userId)
+            inboxTotal = mailbox.inbox.total
+            inboxUnread = mailbox.inbox.unread
+          } catch (statsErr) {
+            sanitizeError('Exact inbox stats error', statsErr)
+            exactTotalsNote = 'Exact inbox totals were temporarily unavailable; the totalEmails below is a recent sample only.'
           }
 
           return {
@@ -1633,11 +1711,22 @@ export async function POST(req: Request) {
 
     const tools = createTools(userId, isEmailConnected, userPlan, messages, connectedProviderName)
 
-    let systemPrompt = SYSTEM_PROMPT
+    // Swap {{SEARCH_SYNTAX}} for the operator guidance the connected provider
+    // actually understands. Gmail is the default so nothing changes for the
+    // existing (and unconnected) case.
+    const isOutlookUser = connectedProviderName === 'outlook'
+    const searchSyntax = isOutlookUser ? OUTLOOK_SEARCH_SYNTAX : GMAIL_SEARCH_SYNTAX
+    // Function replacer so a future `$` in the guidance text is never treated as
+    // a replacement pattern ($&, $1, ...).
+    let systemPrompt = SYSTEM_PROMPT.replace('{{SEARCH_SYNTAX}}', () => searchSyntax)
     if (!isEmailConnected) {
       systemPrompt += '\n\n⚠️ NOTE: No email is connected yet. Encourage the user to connect their Gmail or Outlook to unlock all these powerful features!'
-    } else if (connectedProviderName === 'outlook') {
-      systemPrompt += '\n\n📧 NOTE: The user has Outlook connected. All email tools work with their Outlook/Microsoft account. Use Outlook-appropriate terminology (folders instead of labels, flagged instead of starred, etc.).'
+    } else if (isOutlookUser) {
+      systemPrompt += `\n\n📧 NOTE: The user has Outlook connected. All email tools work with their Outlook/Microsoft account. Use Outlook-appropriate terminology:
+- "folders" and "categories", NEVER "labels" — getLabels lists Outlook FOLDERS, createLabel creates a FOLDER, and applyLabels MOVES emails into a folder (an email lives in exactly one folder, so only the first ID is used).
+- "flagged", NEVER "starred" — starEmails/unstarEmails flag and unflag in Outlook.
+- "Junk Email" instead of "Spam", "Deleted Items" instead of "Trash".
+- removeLabels is NOT supported on Outlook. Never offer it, never promise that a label was removed. If it is called it returns unsupported: true — relay that honestly and suggest moving the emails to another folder instead.`
     }
     if (userPlan === 'pro') {
       systemPrompt += PRO_SYSTEM_PROMPT
