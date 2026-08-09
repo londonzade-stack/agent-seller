@@ -3,6 +3,7 @@ import { getGmailClient, refreshAccessToken } from './client'
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createSupabaseAdmin, SupabaseClient } from '@supabase/supabase-js'
 import { decryptToken, encrypt } from '@/lib/encryption'
+import { safeFetch } from '@/lib/safe-fetch'
 
 // RFC 2047 MIME encode a header value if it contains non-ASCII characters
 // Prevents mojibake like "Ã¢Â€Â™" for curly quotes in email subjects
@@ -1230,7 +1231,7 @@ export async function unsubscribeFromEmail(
   // Method 1: RFC 8058 One-Click Unsubscribe (HTTP POST)
   if (hasOneClick && parsed.urls.length > 0) {
     try {
-      const res = await fetch(parsed.urls[0], {
+      const res = await safeFetch(parsed.urls[0], {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'List-Unsubscribe=One-Click',

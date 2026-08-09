@@ -539,7 +539,17 @@ export function AnalyticsView({ isEmailConnected, onConnectEmail, onSendToAgent,
                                         <button
                                           onClick={(e) => {
                                             e.stopPropagation()
-                                            onSendToAgent(`[Sender: ${sender.sender}] Email: "${email.subject}" from ${email.from} on ${new Date(email.date).toLocaleDateString()} — "${email.snippet}"`)
+                                            // Pass ONLY the provider-assigned message ID. The sender
+                                            // string, subject and snippet are attacker-authored text;
+                                            // this string becomes a role='user' chat message, which the
+                                            // agent treats as its trusted instruction source. Interpolating
+                                            // email content here would launder it past wrapUntrusted(),
+                                            // which only applies to content arriving via a tool result.
+                                            // The model fetches the body itself through readEmail /
+                                            // getEmailThread. Note sender.sender is the raw From header
+                                            // ("Display Name <addr>"), not a bare address, so it is not
+                                            // safe to include either.
+                                            onSendToAgent(`Read the email with ID ${email.id} and help me with it — summarize what it says and suggest how I should respond.`)
                                           }}
                                           className="shimmer-badge flex items-center gap-1 px-2 py-0.5 rounded-full transition-colors text-[11px] font-medium"
                                           title="Send to Agent"

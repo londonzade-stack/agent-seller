@@ -163,7 +163,9 @@ function formatBriefingDetails(result: Record<string, unknown>, status: string, 
     const total = result.totalEmails as number || 0
     const unread = result.unread as number || 0
     const timeframe = result.timeframe as string || 'today'
-    const topSenders = (result.topSenders as Array<{ sender: string; count: number }>) || []
+    const topSenders = Array.isArray(result.topSenders)
+      ? (result.topSenders as Array<{ sender?: unknown; count?: unknown }>)
+      : []
     return (
       <div className="space-y-2 text-sm">
         <div className="flex flex-wrap gap-2 sm:gap-4">
@@ -185,12 +187,12 @@ function formatBriefingDetails(result: Record<string, unknown>, status: string, 
             <p className="text-xs font-medium text-stone-400 dark:text-zinc-500 mb-1.5">Top Senders</p>
             <div className="space-y-1">
               {topSenders.slice(0, 5).map((s, i) => {
-                const senderName = s.sender.replace(/<[^>]+>/g, '').replace(/"/g, '').trim()
+                const senderName = String(s?.sender ?? '').replace(/<[^>]+>/g, '').replace(/"/g, '').trim()
                 const shortName = senderName.length > 35 ? senderName.slice(0, 35) + '…' : senderName
                 return (
                   <div key={i} className="flex items-center justify-between text-xs">
                     <span className="text-stone-600 dark:text-zinc-400 truncate mr-2">{shortName}</span>
-                    <span className="text-stone-400 dark:text-zinc-600 shrink-0">{s.count}</span>
+                    <span className="text-stone-400 dark:text-zinc-600 shrink-0">{String(s?.count ?? 0)}</span>
                   </div>
                 )
               })}
@@ -825,11 +827,12 @@ function humanizeToolOutput(toolName: string, output: Record<string, unknown>): 
 
   switch (toolName) {
     case 'searchEmails': {
-      const emails = output.emails as Array<Record<string, unknown>> | undefined
+      const emails = Array.isArray(output.emails) ? output.emails : null
       if (emails) {
         lines.push(`Found ${emails.length} email${emails.length === 1 ? '' : 's'}`)
-        emails.slice(0, 3).forEach(e => {
-          const from = (e.from as string || '').split('<')[0].trim()
+        emails.slice(0, 3).forEach(item => {
+          const e = (item || {}) as Record<string, unknown>
+          const from = (typeof e.from === 'string' ? e.from : '').split('<')[0].trim()
           const subject = String(e.subject || 'No subject').slice(0, 50)
           lines.push(`• ${from ? from + ': ' : ''}${subject}`)
         })
@@ -849,13 +852,13 @@ function humanizeToolOutput(toolName: string, output: Record<string, unknown>): 
       break
     }
     case 'getEmailThread': {
-      const messages = output.messages as Array<unknown> | undefined
+      const messages = Array.isArray(output.messages) ? output.messages : null
       if (messages) lines.push(`Loaded thread with ${messages.length} message${messages.length === 1 ? '' : 's'}`)
       else lines.push('Thread loaded')
       break
     }
     case 'getRecentEmails': {
-      const emails = output.emails as Array<unknown> | undefined
+      const emails = Array.isArray(output.emails) ? output.emails : null
       if (emails) lines.push(`Got ${emails.length} recent email${emails.length === 1 ? '' : 's'}`)
       else lines.push('Loaded recent emails')
       break
@@ -902,11 +905,12 @@ function humanizeToolOutput(toolName: string, output: Record<string, unknown>): 
       else lines.push('Bulk trash complete')
       break
     case 'findUnsubscribableEmails': {
-      const emails = output.emails as Array<Record<string, unknown>> | undefined
+      const emails = Array.isArray(output.emails) ? output.emails : null
       if (emails) {
         lines.push(`Found ${emails.length} sender${emails.length === 1 ? '' : 's'} with unsubscribe option`)
-        emails.slice(0, 3).forEach(e => {
-          lines.push(`• ${e.senderName || e.from || 'Unknown sender'}`)
+        emails.slice(0, 3).forEach(item => {
+          const e = (item || {}) as Record<string, unknown>
+          lines.push(`• ${String(e.senderName || e.from || 'Unknown sender')}`)
         })
         if (emails.length > 3) lines.push(`  ...and ${emails.length - 3} more`)
       } else {
@@ -920,7 +924,7 @@ function humanizeToolOutput(toolName: string, output: Record<string, unknown>): 
       if (output.unread) lines.push(`Unread: ${output.unread}`)
       break
     case 'getLabels': {
-      const labels = output.labels as Array<unknown> | undefined
+      const labels = Array.isArray(output.labels) ? output.labels : null
       if (labels) lines.push(`Found ${labels.length} label${labels.length === 1 ? '' : 's'}`)
       else lines.push('Labels loaded')
       break
@@ -1052,10 +1056,8 @@ function AgentChatInner({ user, isEmailConnected, sessionId: initialSessionId, i
   const [input, setInput] = useState('')
   const [showTips, setShowTips] = useState(false)
   const [isTimedOut, setIsTimedOut] = useState(false)
-  const [loadingStartTime, setLoadingStartTime] = useState<number | null>(null)
   const scrollAreaRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const timeoutRef = useRef<NodeJS.Timeout | null>(null)
   const [sessionId, setSessionId] = useState<string | null>(initialSessionId)
   const sessionCreatingRef = useRef(false)
   const [briefingLogs, setBriefingLogs] = useState<{ task_title: string; status: string; result: Record<string, unknown>; error_message: string | null; started_at: string }[]>([])
@@ -1119,23 +1121,23 @@ function AgentChatInner({ user, isEmailConnected, sessionId: initialSessionId, i
     return getToolMeta(toolName)
   }, [messages, isLoading])
 
-  // Handle timeout
+  // Keep the latest stop() reachable without making it a timer dependency —
+  // an unstable identity would restart (and immediately cancel) the timeout every render
+  const stopRef = useRef(stop)
+  useEffect(() => { stopRef.current = stop }, [stop])
+
+  // Handle timeout — depends only on isLoading so nothing can cancel the timer early.
+  // On unload (!isLoading) the cleanup clears it but leaves isTimedOut set, so the
+  // timeout message stays visible until the next request starts.
   useEffect(() => {
-    if (isLoading && !loadingStartTime) {
-      setLoadingStartTime(Date.now())
-      setIsTimedOut(false)
-      timeoutRef.current = setTimeout(() => {
-        setIsTimedOut(true)
-        if (stop) stop()
-      }, REQUEST_TIMEOUT)
-    }
-    if (!isLoading) {
-      setLoadingStartTime(null)
-      // Don't reset isTimedOut here — let the timeout message stay visible
-      if (timeoutRef.current) { clearTimeout(timeoutRef.current); timeoutRef.current = null }
-    }
-    return () => { if (timeoutRef.current) clearTimeout(timeoutRef.current) }
-  }, [isLoading, loadingStartTime, stop])
+    if (!isLoading) return
+    setIsTimedOut(false)
+    const timer = setTimeout(() => {
+      setIsTimedOut(true)
+      stopRef.current?.()
+    }, REQUEST_TIMEOUT)
+    return () => clearTimeout(timer)
+  }, [isLoading])
 
   // Lazily create a session if one doesn't exist yet, returns the session ID
   const ensureSession = useCallback(async (): Promise<string | null> => {
@@ -1321,11 +1323,10 @@ function AgentChatInner({ user, isEmailConnected, sessionId: initialSessionId, i
     // No message sent to AI — just dismiss the card silently
   }
 
-  const handleStop = () => { if (stop) stop(); setIsTimedOut(false); setLoadingStartTime(null) }
+  const handleStop = () => { if (stop) stop(); setIsTimedOut(false) }
 
   const handleRetry = () => {
     setIsTimedOut(false)
-    setLoadingStartTime(null)
     const lastUserMessage = [...messages].reverse().find(m => m.role === 'user')
     if (lastUserMessage) {
       const text = lastUserMessage.parts.filter((p): p is { type: 'text'; text: string } => p.type === 'text').map(p => p.text).join('')

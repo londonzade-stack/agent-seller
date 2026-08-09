@@ -342,7 +342,14 @@ export function ContactsView({ isEmailConnected, onConnectEmail, onSendToAgent, 
                                     <button
                                       onClick={(e) => {
                                         e.stopPropagation()
-                                        onSendToAgent(`[Contact: ${contact.name || contact.email}] Email: "${email.subject || '(No subject)'}" from ${email.from} on ${email.date ? new Date(email.date).toLocaleDateString() : 'unknown date'} — "${email.snippet || ''}"`)
+                                        // Pass ONLY the provider-assigned message ID. Subject, sender
+                                        // display name and snippet are attacker-authored text; this
+                                        // string becomes a role='user' chat message, which the agent
+                                        // treats as its trusted instruction source. Interpolating email
+                                        // content here would launder it past wrapUntrusted(), which only
+                                        // applies to content that arrives via a tool result. The model
+                                        // fetches the body itself through readEmail / getEmailThread.
+                                        onSendToAgent(`Read the email with ID ${email.id} and help me with it — summarize what it says and suggest how I should respond.`)
                                       }}
                                       className="shimmer-badge flex items-center gap-1 px-2 py-0.5 rounded-full transition-colors text-[11px] font-medium"
                                       title="Send to Agent"

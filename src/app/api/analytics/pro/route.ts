@@ -1,6 +1,7 @@
 import { createClient } from '@/lib/supabase/server'
 import { scanInboxForEmails, findUnsubscribableEmails } from '@/lib/email/unified'
 import { sanitizeError } from '@/lib/logger'
+import { requireProAccess, proAccessDeniedResponse } from '@/lib/entitlements'
 
 export const dynamic = 'force-dynamic'
 
@@ -13,18 +14,10 @@ export async function GET() {
       return Response.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    // Check plan
-    const { data: sub } = await supabase
-      .from('subscriptions')
-      .select('plan, status')
-      .eq('user_id', user.id)
-      .single()
-
-    const plan = sub?.plan || 'basic'
-    const isPro = plan === 'pro'
-
-    if (!isPro) {
-      return Response.json({ error: 'Pro plan required' }, { status: 403 })
+    // Check Pro access (paid & active/trialing, or comped)
+    const access = await requireProAccess(supabase, user.id)
+    if (!access.ok) {
+      return proAccessDeniedResponse()
     }
 
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)

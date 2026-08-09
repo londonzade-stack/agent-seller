@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { calculateNextRun } from '@/lib/recurring-tasks'
 import { sanitizeError } from '@/lib/logger'
+import { requireProAccess, proAccessDeniedResponse } from '@/lib/entitlements'
 
 // GET /api/recurring-tasks — List all recurring tasks for the current user
 export async function GET() {
@@ -54,14 +55,9 @@ export async function POST(req: Request) {
   if (authError || !user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
   // Pro plan gate
-  const { data: subscription } = await supabase
-    .from('subscriptions')
-    .select('plan')
-    .eq('user_id', user.id)
-    .single()
-  const plan = subscription?.plan || 'basic'
-  if (plan !== 'pro') {
-    return NextResponse.json({ error: 'Recurring automations require a Pro plan.' }, { status: 403 })
+  const access = await requireProAccess(supabase, user.id)
+  if (!access.ok) {
+    return proAccessDeniedResponse('Recurring automations require a Pro plan.')
   }
 
   const body = await req.json()

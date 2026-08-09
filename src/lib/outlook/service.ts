@@ -2,6 +2,7 @@ import { graphRequest, refreshOutlookAccessToken } from './client'
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createSupabaseAdmin, SupabaseClient } from '@supabase/supabase-js'
 import { decryptToken, encrypt } from '@/lib/encryption'
+import { safeFetch } from '@/lib/safe-fetch'
 
 interface EmailConnection {
   id: string
@@ -921,7 +922,7 @@ export async function unsubscribeOutlookEmail(
 
   if (hasOneClick && urls.length > 0) {
     try {
-      const res = await fetch(urls[0], {
+      const res = await safeFetch(urls[0], {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'List-Unsubscribe=One-Click',
