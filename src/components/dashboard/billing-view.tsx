@@ -26,6 +26,8 @@ interface BillingStatus {
   trialEnd: string | null
   currentPeriodEnd: string | null
   hasStripeCustomer: boolean
+  /** False once the user has trialed before — they are billed immediately. */
+  trialEligible: boolean
 }
 
 interface BillingViewProps {
@@ -39,6 +41,8 @@ export function BillingView({ onStatusChange, onPlanChange }: BillingViewProps) 
   const [loading, setLoading] = useState(true)
   const [actionLoading, setActionLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [updatingPlan, setUpdatingPlan] = useState(false)
+  const [successMessage, setSuccessMessage] = useState<string | null>(null)
 
   const handleSignOut = async () => {
     const supabase = createClient()
@@ -46,18 +50,20 @@ export function BillingView({ onStatusChange, onPlanChange }: BillingViewProps) 
     router.push('/')
   }
 
-  const fetchBillingStatus = async () => {
+  const fetchBillingStatus = async (): Promise<BillingStatus | null> => {
     setLoading(true)
     setError(null)
     try {
       const res = await fetch('/api/billing/status')
       if (!res.ok) throw new Error('Failed to fetch billing status')
-      const data = await res.json()
+      const data: BillingStatus = await res.json()
       setBilling(data)
       onStatusChange?.(data.status)
       if (data.plan) onPlanChange?.(data.plan)
+      return data
     } catch {
       setError('Failed to load billing information. Try again.')
+      return null
     } finally {
       setLoading(false)
     }
@@ -79,21 +85,53 @@ export function BillingView({ onStatusChange, onPlanChange }: BillingViewProps) 
 
   const handleCheckout = async (plan?: 'basic' | 'pro') => {
     const checkoutPlan = plan || selectedPlan
+    const checkoutInterval = isAnnual ? 'year' : 'month'
+    const previousPlan = billing?.plan
+    const previousInterval = billing?.billingInterval
     setActionLoading(true)
     setError(null)
+    setSuccessMessage(null)
     try {
       const res = await fetch('/api/billing/checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plan: checkoutPlan, interval: isAnnual ? 'year' : 'month' }),
+        body: JSON.stringify({ plan: checkoutPlan, interval: checkoutInterval }),
       })
       const data = await res.json()
       if (!res.ok) {
         setError(data.error || 'Failed to start checkout. Please try again.')
         return
       }
+      // New subscriber — Stripe Checkout session created, redirect to pay.
       if (data.url) {
         window.location.href = data.url
+        return
+      }
+      // Existing subscription updated in place. plan/billing_interval only land
+      // in our DB via the customer.subscription.updated webhook, so poll for a
+      // few seconds until the change shows up rather than refetching once.
+      if (data.updated) {
+        setUpdatingPlan(true)
+        try {
+          for (let attempt = 0; attempt < 5; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 1500))
+            const next = await fetchBillingStatus()
+            if (
+              next &&
+              (next.plan !== previousPlan || next.billingInterval !== previousInterval)
+            ) {
+              break
+            }
+          }
+        } finally {
+          setUpdatingPlan(false)
+        }
+        setSuccessMessage(
+          `Your plan has been updated to ${checkoutPlan === 'pro' ? 'Pro' : 'Basic'} (${
+            checkoutInterval === 'year' ? 'annual' : 'monthly'
+          }). Any price difference is prorated on your next invoice.`,
+        )
+        return
       }
     } catch {
       setError('Failed to start checkout. Please try again.')
@@ -235,6 +273,22 @@ export function BillingView({ onStatusChange, onPlanChange }: BillingViewProps) 
               </div>
             )}
 
+            {/* Plan change in flight — waiting on the Stripe webhook to land */}
+            {updatingPlan && (
+              <div className="flex items-center gap-2 p-3 rounded-lg bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/20 text-sm text-blue-600 dark:text-blue-400">
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                Updating your plan…
+              </div>
+            )}
+
+            {/* Plan change confirmed */}
+            {successMessage && !updatingPlan && (
+              <div className="flex items-start gap-2 p-3 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/20 text-sm text-emerald-600 dark:text-emerald-400">
+                <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                {successMessage}
+              </div>
+            )}
+
             {/* ─── SUBSCRIBED VIEW (active or trialing with Stripe) ──── */}
             {isSubscribed && (
               <>
@@ -326,7 +380,9 @@ export function BillingView({ onStatusChange, onPlanChange }: BillingViewProps) 
                           })()}
                         </p>
                         <p className="text-sm text-blue-700 dark:text-blue-300 mt-1">
-                          Your card on file will be charged automatically when the trial ends. You can cancel anytime from Manage Billing.
+                          {billing.hasStripeCustomer
+                            ? 'Your card on file will be charged automatically when the trial ends. You can cancel anytime from Manage Billing.'
+                            : 'Your trial is active. No payment method is on file for this account.'}
                         </p>
                       </div>
                     </div>
@@ -340,34 +396,46 @@ export function BillingView({ onStatusChange, onPlanChange }: BillingViewProps) 
                     {billing.plan === 'basic' && (
                       <Button
                         onClick={() => handleCheckout('pro')}
-                        disabled={actionLoading}
+                        disabled={actionLoading || updatingPlan}
                         className="w-full bg-blue-600 hover:bg-blue-700 text-white dark:bg-blue-500 dark:hover:bg-blue-600"
                       >
-                        {actionLoading ? (
+                        {actionLoading || updatingPlan ? (
                           <Loader2 className="h-4 w-4 mr-2 animate-spin" />
                         ) : (
                           <ArrowRight className="h-4 w-4 mr-2" />
                         )}
-                        Upgrade to Pro — {isAnnual ? '$400/year' : '$40/month'}
+                        {updatingPlan
+                          ? 'Updating your plan…'
+                          : `Upgrade to Pro — ${isAnnual ? '$400/year' : '$40/month'}`}
                       </Button>
                     )}
 
-                    <Button
-                      onClick={handlePortal}
-                      disabled={actionLoading}
-                      variant="outline"
-                      className="w-full border-zinc-200 dark:border-white/10"
-                    >
-                      {actionLoading ? (
-                        <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                      ) : (
-                        <ExternalLink className="h-4 w-4 mr-2" />
-                      )}
-                      Manage Billing
-                    </Button>
-                    <p className="text-xs text-zinc-400 dark:text-zinc-600 text-center">
-                      Update payment method, view invoices, or cancel subscription
-                    </p>
+                    {/* Portal requires a Stripe customer — comped/manually-granted accounts have none */}
+                    {billing.hasStripeCustomer ? (
+                      <>
+                        <Button
+                          onClick={handlePortal}
+                          disabled={actionLoading}
+                          variant="outline"
+                          className="w-full border-zinc-200 dark:border-white/10"
+                        >
+                          {actionLoading ? (
+                            <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                          ) : (
+                            <ExternalLink className="h-4 w-4 mr-2" />
+                          )}
+                          Manage Billing
+                        </Button>
+                        <p className="text-xs text-zinc-400 dark:text-zinc-600 text-center">
+                          Update payment method, view invoices, or cancel subscription
+                        </p>
+                      </>
+                    ) : (
+                      <p className="text-xs text-zinc-400 dark:text-zinc-600 text-center">
+                        This account was granted access manually, so there&apos;s no billing portal to
+                        manage. Contact support if you need to make a change.
+                      </p>
+                    )}
                   </div>
                 </Card>
               </>
@@ -518,12 +586,19 @@ export function BillingView({ onStatusChange, onPlanChange }: BillingViewProps) 
                       ) : (
                         <CreditCard className="h-4 w-4 mr-2" />
                       )}
-                      Start Free Trial — {isAnnual
-                        ? `${selectedPlan === 'pro' ? '$400' : '$200'}/year after 14 days`
-                        : `${selectedPlan === 'pro' ? '$40' : '$20'}/month after 14 days`}
+                      {/* Returning customers no longer get a trial — don't promise one */}
+                      {billing.trialEligible
+                        ? `Start Free Trial — ${isAnnual
+                            ? `${selectedPlan === 'pro' ? '$400' : '$200'}/year after 14 days`
+                            : `${selectedPlan === 'pro' ? '$40' : '$20'}/month after 14 days`}`
+                        : `Subscribe — ${isAnnual
+                            ? `${selectedPlan === 'pro' ? '$400' : '$200'}/year`
+                            : `${selectedPlan === 'pro' ? '$40' : '$20'}/month`}`}
                     </Button>
                     <p className="text-xs text-zinc-400 dark:text-zinc-600 text-center">
-                      14-day free trial. Cancel anytime.
+                      {billing.trialEligible
+                        ? '14-day free trial. Cancel anytime.'
+                        : 'Billed immediately. Cancel anytime.'}
                     </p>
                   </div>
                 </Card>

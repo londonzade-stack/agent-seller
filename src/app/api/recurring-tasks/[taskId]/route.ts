@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { calculateNextRun } from '@/lib/recurring-tasks'
 import { sanitizeError } from '@/lib/logger'
+import { requireProAccess, proAccessDeniedResponse } from '@/lib/entitlements'
 
 // GET /api/recurring-tasks/[taskId] — Get a single task with recent logs
 export async function GET(
@@ -33,7 +34,7 @@ export async function GET(
   return NextResponse.json({ task, logs: logs || [] })
 }
 
-// PATCH /api/recurring-tasks/[taskId] — Update a task
+// PATCH /api/recurring-tasks/[taskId] — Update a task (Pro plan only)
 export async function PATCH(
   req: Request,
   { params }: { params: Promise<{ taskId: string }> }
@@ -42,6 +43,13 @@ export async function PATCH(
   const supabase = await createClient()
   const { data: { user }, error: authError } = await supabase.auth.getUser()
   if (authError || !user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+
+  // Pro plan gate — mirrors POST /api/recurring-tasks. Without it a downgraded
+  // user could re-enable or reschedule an automation that they can no longer create.
+  const access = await requireProAccess(supabase, user.id)
+  if (!access.ok) {
+    return proAccessDeniedResponse('Recurring automations require a Pro plan.')
+  }
 
   const body = await req.json()
   const updates: Record<string, unknown> = {}
@@ -95,6 +103,8 @@ export async function PATCH(
 }
 
 // DELETE /api/recurring-tasks/[taskId] — Delete a task
+// Intentionally NOT Pro-gated: a downgraded user must always be able to remove
+// their own automations, otherwise they'd be stuck with rows they can't clean up.
 export async function DELETE(
   _req: Request,
   { params }: { params: Promise<{ taskId: string }> }

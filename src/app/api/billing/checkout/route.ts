@@ -56,9 +56,71 @@ export async function POST(req: Request) {
     // Look up existing subscription row
     const { data: subscription } = await admin
       .from('subscriptions')
-      .select('stripe_customer_id')
+      .select('stripe_customer_id, stripe_subscription_id, status, trial_start')
       .eq('user_id', user.id)
       .single()
+
+    // Upgrade / plan-switch path: if the user already has an active or trialing
+    // subscription, modify it in place rather than creating a second Checkout
+    // session (which would double-bill them and grant a second free trial).
+    if (
+      subscription?.stripe_subscription_id &&
+      (subscription.status === 'active' || subscription.status === 'trialing')
+    ) {
+      // The stored subscription can be stale (deleted in Stripe, wrong mode/key,
+      // etc). Treat a failed retrieve as "no subscription to modify" and fall
+      // through to the normal Checkout flow below rather than 500ing, so the
+      // user is never stuck. Genuinely unexpected failures during the update
+      // itself still return 500.
+      const existingSub = await getStripe()
+        .subscriptions.retrieve(subscription.stripe_subscription_id)
+        .catch((error: unknown) => {
+          sanitizeError(
+            'Billing checkout: stored subscription unretrievable, falling back to new checkout',
+            error,
+          )
+          return null
+        })
+
+      if (existingSub) {
+        try {
+          const existingItem = existingSub.items.data[0]
+
+          // Create a Price backed by a NEW product named for the plan the user
+          // is actually buying. Reusing the existing price.product id made a
+          // Basic→Pro upgrade keep invoicing as "Emailligence Basic".
+          // subscriptions.update's inline price_data only accepts an existing
+          // `product` id (it has no product_data), hence the separate create.
+          const newPrice = await getStripe().prices.create({
+            currency: 'usd',
+            unit_amount: amount,
+            recurring: { interval },
+            product_data: {
+              name: `${planConfig.name}${interval === 'year' ? ' (Annual)' : ''}`,
+            },
+          })
+
+          await getStripe().subscriptions.update(subscription.stripe_subscription_id, {
+            items: [
+              {
+                id: existingItem.id,
+                price: newPrice.id,
+              },
+            ],
+            proration_behavior: 'create_prorations',
+            metadata: { plan, interval },
+          })
+
+          return Response.json({ updated: true })
+        } catch (error) {
+          sanitizeError('Billing checkout: failed to update existing subscription', error)
+          return new Response(
+            JSON.stringify({ error: 'Failed to update subscription. Please try again.' }),
+            { status: 500 },
+          )
+        }
+      }
+    }
 
     let stripeCustomerId = subscription?.stripe_customer_id
 
@@ -71,7 +133,7 @@ export async function POST(req: Request) {
       stripeCustomerId = customer.id
 
       // Upsert the customer ID — handles users who signed up before subscriptions table existed
-      await admin
+      const { error: customerUpsertError } = await admin
         .from('subscriptions')
         .upsert(
           {
@@ -80,10 +142,23 @@ export async function POST(req: Request) {
           },
           { onConflict: 'user_id' }
         )
+      if (customerUpsertError) {
+        sanitizeError('Billing checkout: failed to upsert stripe_customer_id', customerUpsertError)
+        return new Response(
+          JSON.stringify({ error: 'Checkout failed. Please try again.' }),
+          { status: 500 },
+        )
+      }
     }
 
     // Determine the app URL for redirects
     const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'
+
+    // Only first-time subscribers get the 14-day free trial. If the user has
+    // trialed before (trial_start set) or has ever had a Stripe subscription,
+    // omit the trial to prevent trial abuse.
+    const hasTrialedBefore =
+      !!subscription?.trial_start || !!subscription?.stripe_subscription_id
 
     // Create a Checkout session with plan-specific pricing
     const session = await getStripe().checkout.sessions.create({
@@ -104,18 +179,17 @@ export async function POST(req: Request) {
         },
       ],
       subscription_data: {
-        trial_period_days: 14,
+        ...(hasTrialedBefore ? {} : { trial_period_days: 14 }),
         metadata: { plan, interval }, // Store plan and interval in Stripe subscription metadata
       },
       success_url: `${appUrl}/dashboard?billing=success`,
       cancel_url: `${appUrl}/dashboard?billing=canceled`,
     })
 
-    // Store the plan and billing interval in subscriptions table immediately
-    await admin
-      .from('subscriptions')
-      .update({ plan, billing_interval: interval })
-      .eq('user_id', user.id)
+    // NOTE: plan/billing_interval are intentionally NOT written here. Writing
+    // them before payment would let a user self-upgrade by abandoning checkout.
+    // The subscription.created/updated webhook derives plan/interval from the
+    // Stripe subscription metadata, so entitlement is set only after payment.
 
     return Response.json({ url: session.url })
   } catch (error) {

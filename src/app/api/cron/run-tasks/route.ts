@@ -1,6 +1,7 @@
 import { createClient as createSupabaseAdmin } from '@supabase/supabase-js'
 import { sanitizeError } from '@/lib/logger'
 import { calculateNextRun } from '@/lib/recurring-tasks'
+import { requireProAccess } from '@/lib/entitlements'
 import {
   scanInboxForEmails,
   archiveEmails,
@@ -212,8 +213,30 @@ export async function GET(req: Request) {
       return Response.json({ message: 'No tasks due', processed: 0 })
     }
 
+    // Entitlement results are cached per user so a batch with several tasks
+    // belonging to the same owner only costs one lookup.
+    const entitlementCache = new Map<string, boolean>()
+
     // Process each task
     for (const task of dueTasks as TaskRow[]) {
+      // Pro plan gate: after a downgrade/cancellation the row still exists and is
+      // still "due", so without this check the automation would run forever.
+      // Skip the row (leaving it enabled and untouched) and keep processing the rest.
+      let entitled = entitlementCache.get(task.user_id)
+      if (entitled === undefined) {
+        entitled = (await requireProAccess(supabase, task.user_id)).ok
+        entitlementCache.set(task.user_id, entitled)
+      }
+      if (!entitled) {
+        results.push({
+          taskId: task.id,
+          title: task.title,
+          status: 'skipped',
+          error: 'skipped: no entitlement',
+        })
+        continue
+      }
+
       // Create execution log entry
       const { data: logEntry } = await supabase
         .from('task_execution_logs')

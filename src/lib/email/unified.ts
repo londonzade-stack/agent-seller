@@ -58,6 +58,7 @@ import {
   sendOutlookDraft,
   getOutlookFolders,
   createOutlookFolder,
+  moveToFolder,
   archiveOutlookEmails,
   trashOutlookEmails,
   bulkTrashOutlookByQuery,
@@ -289,28 +290,105 @@ export async function createLabel(userId: string, name: string, colors?: { backg
   return gmailCreateLabel(userId, name, colors)
 }
 
-// applyLabels (Gmail only — Outlook uses moveToFolder, but we handle it)
+/**
+ * applyLabels
+ *
+ * Gmail labelling is additive and non-destructive. Outlook has no labels, so
+ * the closest equivalent is MOVING the message into a folder — a message lives
+ * in exactly one folder, so the move takes it out of wherever it was. The
+ * Outlook result spells that out instead of pretending a label was added.
+ */
 export async function applyLabels(userId: string, emailIds: string[], labelIds: string[], adminClient?: SupabaseClient) {
   const provider = await getConnectedProvider(userId, adminClient)
   if (!provider) throw new Error('No email connection found for user')
 
   if (provider.provider === 'outlook') {
-    // For Outlook, "applying a label" means moving to a folder
-    // Move to the first folder specified
-    const { moveToFolder } = await import('@/lib/outlook/service')
-    return moveToFolder(userId, emailIds, labelIds[0], adminClient)
+    const destinationFolderId = labelIds[0]
+    if (!destinationFolderId) {
+      throw new Error(
+        'Outlook has no labels — applying one moves the message into a folder, so a destination folder id is required.'
+      )
+    }
+
+    const result = await moveToFolder(userId, emailIds, destinationFolderId, adminClient)
+    const ignored = labelIds.length - 1
+
+    return {
+      ...result,
+      provider: 'outlook' as const,
+      operation: 'move' as const,
+      destinationFolderId,
+      message:
+        `Outlook has no labels: moved ${result.modifiedCount} email(s) into the folder rather than tagging them, ` +
+        `so they are no longer in their previous folder.` +
+        (ignored > 0 ? ` ${ignored} further label(s) were ignored — a message can only live in one folder.` : ''),
+    }
   }
   return gmailApplyLabels(userId, emailIds, labelIds, adminClient)
 }
 
-// removeLabels (Gmail-specific; Outlook doesn't have label removal — move back to inbox)
+// Gmail system labels whose *removal* has a genuine Outlook equivalent.
+// Ordered so folder moves happen last, after the in-place property patches.
+const OUTLOOK_LABEL_REMOVALS = [
+  { label: 'UNREAD', action: 'read' },
+  { label: 'STARRED', action: 'unflag' },
+  { label: 'IMPORTANT', action: 'unimportant' },
+  { label: 'INBOX', action: 'archive' },
+] as const
+
+/**
+ * removeLabels
+ *
+ * Outlook has no labels. This used to return `{ modifiedCount: 0 }` without
+ * touching the mailbox, so the agent reported that labels had been removed
+ * when nothing had happened at all. Now the Gmail system-label idioms are
+ * carried out for real (removing INBOX archives, removing UNREAD marks read,
+ * and so on) and anything else throws, rather than reporting phantom success.
+ */
 export async function removeLabels(userId: string, emailIds: string[], labelIds: string[]) {
   const provider = await getConnectedProvider(userId)
   if (!provider) throw new Error('No email connection found for user')
 
   if (provider.provider === 'outlook') {
-    // Outlook doesn't have label removal — this is a no-op or move to inbox
-    return { modifiedCount: 0 }
+    const requested = new Set(labelIds.map(id => String(id).toUpperCase()))
+    const applicable = OUTLOOK_LABEL_REMOVALS.filter(entry => requested.has(entry.label))
+    const unsupportedLabels = labelIds.filter(
+      id => !OUTLOOK_LABEL_REMOVALS.some(entry => entry.label === String(id).toUpperCase())
+    )
+
+    if (applicable.length === 0) {
+      throw new Error(
+        `Outlook has no labels, so ${labelIds.length > 0 ? `"${labelIds.join('", "')}"` : 'nothing'} cannot be removed. ` +
+        'A message lives in exactly one folder — move it to a different folder, or archive it, instead.'
+      )
+    }
+
+    const performed: string[] = []
+    let modifiedCount = 0
+
+    for (const entry of applicable) {
+      let count = 0
+      if (entry.action === 'read') count = (await markOutlookAsRead(userId, emailIds)).count
+      else if (entry.action === 'unflag') count = (await unflagOutlookEmails(userId, emailIds)).count
+      else if (entry.action === 'unimportant') count = (await markOutlookAsNotImportant(userId, emailIds)).count
+      else if (entry.action === 'archive') count = (await archiveOutlookEmails(userId, emailIds)).archivedCount
+
+      performed.push(entry.action)
+      modifiedCount = Math.max(modifiedCount, count)
+    }
+
+    return {
+      success: true,
+      modifiedCount,
+      provider: 'outlook' as const,
+      performed,
+      unsupportedLabels,
+      message:
+        `Outlook has no labels. Applied the equivalent action(s) [${performed.join(', ')}] to ${modifiedCount} email(s)` +
+        (unsupportedLabels.length > 0
+          ? `; "${unsupportedLabels.join('", "')}" has no Outlook equivalent and was not removed.`
+          : '.'),
+    }
   }
   return gmailRemoveLabels(userId, emailIds, labelIds)
 }

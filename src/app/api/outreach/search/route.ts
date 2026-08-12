@@ -1,6 +1,7 @@
 import { createClient } from '@/lib/supabase/server'
 import { sanitizeError } from '@/lib/logger'
 import { searchWeb, findCompanies } from '@/lib/exa/service'
+import { requireProAccess, proAccessDeniedResponse } from '@/lib/entitlements'
 
 export async function POST(req: Request) {
   try {
@@ -11,19 +12,15 @@ export async function POST(req: Request) {
       return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 })
     }
 
-    // Check Pro plan
-    const { data: subscription } = await supabase
-      .from('subscriptions')
-      .select('status, plan')
-      .eq('user_id', user.id)
-      .single()
-
-    if (!subscription || (subscription.status !== 'active' && subscription.status !== 'trialing')) {
-      return new Response(JSON.stringify({ error: 'Active subscription required' }), { status: 403 })
-    }
-
-    if (subscription.plan !== 'pro') {
-      return new Response(JSON.stringify({ error: 'Pro plan required for outreach search' }), { status: 403 })
+    // Pro plan gate — shared entitlement check so comped accounts are honored.
+    // Denial messages/status codes are unchanged from the previous inline check.
+    const access = await requireProAccess(supabase, user.id)
+    if (!access.ok) {
+      return proAccessDeniedResponse(
+        access.status !== 'active' && access.status !== 'trialing'
+          ? 'Active subscription required'
+          : 'Pro plan required for outreach search',
+      )
     }
 
     const body = await req.json()

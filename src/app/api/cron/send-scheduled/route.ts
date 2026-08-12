@@ -1,6 +1,7 @@
 import { createClient as createSupabaseAdmin } from '@supabase/supabase-js'
 import { sanitizeError } from '@/lib/logger'
 import { sendEmail } from '@/lib/email/unified'
+import { requireProAccess } from '@/lib/entitlements'
 
 export const runtime = 'nodejs'
 export const maxDuration = 300
@@ -57,7 +58,24 @@ export async function GET(req: Request) {
       return Response.json({ message: 'No scheduled emails due', processed: 0 })
     }
 
+    // Entitlement results are cached per user so a batch with several emails
+    // belonging to the same owner only costs one lookup.
+    const entitlementCache = new Map<string, boolean>()
+
     for (const email of dueEmails as ScheduledEmailRow[]) {
+      // Pro plan gate: after a downgrade/cancellation the row is still due, so
+      // without this check we would keep sending mail for an unentitled account.
+      // Skip the row (left 'scheduled', not deleted) and keep processing the rest.
+      let entitled = entitlementCache.get(email.user_id)
+      if (entitled === undefined) {
+        entitled = (await requireProAccess(supabase, email.user_id)).ok
+        entitlementCache.set(email.user_id, entitled)
+      }
+      if (!entitled) {
+        results.push({ id: email.id, status: 'skipped', error: 'skipped: no entitlement' })
+        continue
+      }
+
       // Mark as sending to prevent duplicate processing
       await supabase
         .from('scheduled_emails')

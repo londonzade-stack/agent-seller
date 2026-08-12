@@ -1,6 +1,7 @@
 import { createClient } from '@/lib/supabase/server'
 import { unsubscribeFromEmail } from '@/lib/email/unified'
 import { sanitizeError } from '@/lib/logger'
+import { requireProAccess, proAccessDeniedResponse } from '@/lib/entitlements'
 
 export const dynamic = 'force-dynamic'
 
@@ -13,15 +14,10 @@ export async function POST(request: Request) {
       return Response.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    // Pro plan check
-    const { data: sub } = await supabase
-      .from('subscriptions')
-      .select('plan, status')
-      .eq('user_id', user.id)
-      .single()
-
-    if (sub?.plan !== 'pro') {
-      return Response.json({ error: 'Pro plan required' }, { status: 403 })
+    // Pro access check (paid & active/trialing, or comped)
+    const access = await requireProAccess(supabase, user.id)
+    if (!access.ok) {
+      return proAccessDeniedResponse()
     }
 
     const { emailId } = await request.json()
